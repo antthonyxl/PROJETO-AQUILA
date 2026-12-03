@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 import tempfile
 import threading
 import time
@@ -28,6 +29,19 @@ MAX_RAZOES_COMPRESSAO = 100.0
 LIMIAR_VERIFICACAO_RAZAO = 1024 * 1024
 
 
+def gerar_hash_senha(senha: str) -> str:
+    """Gera hash PBKDF2-HMAC-SHA256 com salt criptográfico de 16 bytes e 600.000 iterações."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", senha.encode("utf-8"), salt, 600_000)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def simular_verificacao_senha(senha: str) -> None:
+    """Executa custo equivalente de PBKDF2 para impedir enumeração de usuários por tempo."""
+    hashlib.pbkdf2_hmac("sha256", (senha or "").encode("utf-8"), _SALT_DUMMY, 600_000)
+    hmac.compare_digest(_HASH_DUMMY.encode("ascii"), _HASH_DUMMY.encode("ascii"))
+
+
 def verificar_senha(senha: str, armazenada: str) -> bool:
     """Valida senha em PBKDF2-HMAC-SHA256 (600.000 iterações) em tempo constante."""
     try:
@@ -42,7 +56,14 @@ def verificar_senha(senha: str, armazenada: str) -> bool:
     return hmac.compare_digest(calculado, esperado)
 
 
-def autenticar_admin(usuario: str, senha: str, admin_user: str, admin_hash: str) -> bool:
+def autenticar_admin(
+    usuario: str,
+    senha: str,
+    admin_user: str,
+    admin_hash: str,
+    *,
+    simular_se_diferente: bool = True,
+) -> bool:
     """Autentica o administrador sem crash com UTF-8 e sem vazamento de tempo no usuário."""
     usuario_bytes = (usuario or "").strip().encode("utf-8")
     admin_bytes = (admin_user or "").strip().encode("utf-8")
@@ -50,9 +71,8 @@ def autenticar_admin(usuario: str, senha: str, admin_user: str, admin_hash: str)
     if usuario_ok:
         senha_ok = verificar_senha(senha or "", admin_hash)
     else:
-        # Executa PBKDF2 mesmo com usuário inválido para evitar enumeração por tempo.
-        hashlib.pbkdf2_hmac("sha256", (senha or "").encode("utf-8"), _SALT_DUMMY, 600_000)
-        hmac.compare_digest(_HASH_DUMMY.encode("ascii"), _HASH_DUMMY.encode("ascii"))
+        if simular_se_diferente:
+            simular_verificacao_senha(senha)
         senha_ok = False
     return usuario_ok and senha_ok
 
@@ -183,19 +203,25 @@ def sessao_valida(session_state: dict, agora: float | None = None) -> bool:
     return True
 
 
-def iniciar_sessao(session_state: dict, agora: float | None = None) -> None:
-    """Marca a sessão como autenticada e inicializa os carimbos de tempo."""
+def iniciar_sessao(session_state: dict, agora: float | None = None, identidade: dict | None = None) -> None:
+    """Marca a sessão como autenticada, registra a identidade e inicializa os carimbos de tempo."""
     t = time.monotonic() if agora is None else agora
     session_state["admin_ok"] = True
     session_state["aq_login_at"] = t
     session_state["aq_last_active"] = t
+    session_state["aq_revalidado_em"] = t
+    if identidade is not None:
+        session_state["aq_usuario"] = dict(identidade)
 
 
 def encerrar_sessao(session_state: dict) -> None:
-    """Remove os marcadores de autenticação da sessão."""
+    """Remove os marcadores de autenticação e limpa filtros de sessão anteriores."""
     session_state["admin_ok"] = False
-    session_state.pop("aq_login_at", None)
-    session_state.pop("aq_last_active", None)
+    for chave in ("aq_login_at", "aq_last_active", "aq_revalidado_em", "aq_usuario", "aq_filtros_cruzados"):
+        session_state.pop(chave, None)
+    for pagina in ("geral", "mensal"):
+        for sufixo in ("ano", "meses", "lojas", "origem", "estados", "distritos", "regioes", "filtros_confirmados"):
+            session_state.pop(f"{pagina}_{sufixo}", None)
 
 
 def sanitizar_celula_excel(valor: object) -> object:

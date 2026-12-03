@@ -237,7 +237,9 @@ def aplicar_tema(escuro: bool) -> None:
       color:var(--aq-text) !important;
     }
     [data-testid="stAppViewContainer"] [data-testid="stButton"] button[kind="primary"] p,
-    [data-testid="stAppViewContainer"] [data-testid="stButton"] button[kind="primary"] span {
+    [data-testid="stAppViewContainer"] [data-testid="stButton"] button[kind="primary"] span,
+    [data-testid="stAppViewContainer"] [data-testid="stDownloadButton"] button[kind="primary"],
+    [data-testid="stAppViewContainer"] [data-testid="stDownloadButton"] button[kind="primary"] :is(p, span, svg) {
       color:#FFFFFF !important;
       -webkit-text-fill-color:#FFFFFF !important;
     }
@@ -768,6 +770,12 @@ def aplicar_tema(escuro: bool) -> None:
     }
     /* Somente a seta de recolher o menu */
     [data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"] {
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }
+    /* Botão Sair do sistema na barra lateral com fonte branca */
+    [data-testid="stSidebar"] .st-key-sair_app [data-testid="stButton"] button,
+    [data-testid="stSidebar"] .st-key-sair_app [data-testid="stButton"] button :is(p, span, svg) {
         color: #FFFFFF !important;
         -webkit-text-fill-color: #FFFFFF !important;
     }

@@ -32,5 +32,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.pdv_lotes, public.pdv_descontos,
     public.pdv_config, public.pdv_metas, public.pdv_auditoria_metas,
     public.rob_lotes, public.rob_receitas, public.rob_config TO aquila_escrita;
 GRANT SELECT ON public.pdv_descontos_atuais, public.rob_receitas_atuais TO aquila_escrita;
+-- Se sql/004_usuarios_rbac.sql já estiver aplicado, concede gestão de acessos apenas à role de escrita:
+DO $$
+BEGIN
+    IF to_regclass('public.pdv_usuarios') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON public.pdv_usuarios, public.pdv_auditoria_usuarios TO aquila_escrita';
+    END IF;
+END $$;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO aquila_escrita;
 GRANT EXECUTE ON FUNCTION public.pdv_ativar_lote(uuid), public.rob_ativar_lote(uuid) TO aquila_escrita;

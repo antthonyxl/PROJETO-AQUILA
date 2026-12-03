@@ -22,3 +22,6 @@ sql/app.py
 ESCALA.md
 LEIA-ME.md
 README.md
+
+streamlit-local.stderr.log
+streamlit-local.stdout.log

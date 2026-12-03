@@ -1,7 +1,6 @@
-"""ÁQUILA | Dashboard Descontos PDV — versão 10 (ranking completo e menu).
+"""ÁQUILA | Dashboard Descontos PDV — versão 11 (RBAC e escopos pré-configurados).
 
-Dashboard executivo com temas claro/escuro. Acesso administrativo provisório.
-Não liberar a gerentes, diretores ou distritais antes de implementar RBAC real.
+Dashboard executivo com temas claro/escuro e controle de acesso por Rede, Região, Distrito e Loja.
 """
 from __future__ import annotations
 
@@ -10,6 +9,8 @@ import decimal
 import html
 import json
 import logging
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,26 @@ from psycopg_pool import ConnectionPool
 
 from aquila_visual import aplicar_tema, cabecalho, kpi, nota, paleta, secao, tabela, tabela_selecionavel, vazio
 from aquila_runtime import configuracao_pool
+from aquila_acessos import (
+    PERFIS,
+    alterar_status_usuario,
+    atualizar_usuario_escopo,
+    autenticar_usuario_banco,
+    carregar_identidade_ativa,
+    criar_usuario,
+    excluir_usuario,
+    filtrar_empresas_autorizadas,
+    identidade_super_admin,
+    inicializar_schema_usuarios,
+    listar_auditoria_usuarios,
+    listar_usuarios,
+    redefinir_senha_usuario,
+    restringir_selecao_empresas,
+    resumo_escopo_usuario,
+    tabela_usuarios_instalada,
+    usuario_eh_admin,
+    usuario_tem_escopo_restrito,
+)
 from aquila_seguranca import (
     ControladorTentativasLogin,
     autenticar_admin,
@@ -189,21 +210,84 @@ def fig_meses(linhas: list[tuple]) -> go.Figure:
     return configurar_figura(fig, 390)
 
 
-def fig_historico_rebaixas(meses: list[tuple]) -> go.Figure:
-    """Valor de desconto por mês; recebe somente períodos realmente carregados."""
+def fig_historico_rebaixas(meses: list[tuple], percentuais_rob: Sequence[tuple] | None = None) -> go.Figure:
+    """Valor de desconto por mês (barras) e % Desconto / ROB mensal em eixo secundário (linha)."""
     rotulos = [mes.strftime("%m/%Y") for mes, _ in meses]
     valores = [float(valor or 0) for _, valor in meses]
-    fig = go.Figure(go.Bar(
-        x=rotulos, y=valores, name="Rebaixas",
+    mapa_pct = dict(percentuais_rob or ())
+    taxas = [mapa_pct.get(mes) for mes, _ in meses]
+    taxas_validas = [float(t) for t in taxas if t is not None]
+    tem_linha_rob = bool(taxas_validas)
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=rotulos, y=valores, name="Rebaixas (R$)",
         marker=dict(color=TEAL, line=dict(color=FUNDO_GRAFICO, width=1)),
         text=[brl(valor, True) for valor in valores], textposition="outside",
         customdata=[brl(valor) for valor in valores],
         hovertemplate="<b>%{x}</b><br>Rebaixas: %{customdata}<extra></extra>",
         cliponaxis=False,
     ))
+
     fig = configurar_figura(fig, 560)
-    fig.update_layout(margin=dict(l=74, r=18, t=48, b=70), bargap=0.32)
-    fig.update_yaxes(tickprefix="R$ ", tickformat="~s", rangemode="tozero", automargin=True)
+    if tem_linha_rob:
+        max_val = max(valores) if valores else 0.0
+        max_pct = max(taxas_validas)
+        top_y1 = max_val * 1.52 if max_val > 0 else 1.0
+        top_y2 = max_pct * 1.18 if max_pct > 0 else 0.1
+
+        # Evita colisão entre o rótulo da linha e o topo/rótulo da barra em cada mês.
+        posicoes_texto = []
+        for v, t in zip(valores, taxas):
+            if t is None:
+                posicoes_texto.append("top center")
+                continue
+            h_bar = (v / top_y1) if top_y1 > 0 else 0.0
+            h_line = (float(t) / top_y2) if top_y2 > 0 else 0.0
+            if h_line < h_bar and (h_bar - h_line) > 0.06:
+                posicoes_texto.append("bottom center")
+            else:
+                posicoes_texto.append("top center")
+
+        cor_rob = "#C65102"
+        fig.add_trace(go.Scatter(
+            x=rotulos,
+            y=[float(t) if t is not None else None for t in taxas],
+            yaxis="y2",
+            name="% Desconto / ROB",
+            mode="lines+markers+text",
+            connectgaps=False,
+            line=dict(color=cor_rob, width=3),
+            marker=dict(size=8, color=cor_rob, line=dict(color=FUNDO_GRAFICO, width=2)),
+            text=[porcentagem_rob(t, casas=3) if t is not None else "" for t in taxas],
+            textposition=posicoes_texto,
+            textfont=dict(color=cor_rob, size=14, weight="bold"),
+            customdata=[porcentagem_rob(t, casas=3) if t is not None else "Sem ROB" for t in taxas],
+            hovertemplate="<b>%{x}</b><br>% Desconto / ROB: %{customdata}<extra></extra>",
+            cliponaxis=False,
+        ))
+        fig.update_layout(
+            showlegend=True,
+            legend=dict(orientation="h", y=1.10, x=0, bgcolor="rgba(0,0,0,0)", font=dict(color=TEXTO, size=12)),
+            margin=dict(l=74, r=68, t=54, b=70),
+            bargap=0.32,
+            yaxis2=dict(
+                overlaying="y",
+                side="right",
+                showgrid=False,
+                zeroline=False,
+                ticksuffix="%",
+                tickformat=".3f",
+                range=[0, top_y2],
+                tickfont=dict(color=cor_rob, size=13),
+                automargin=True,
+            ),
+        )
+        fig.update_yaxes(tickprefix="R$ ", tickformat="~s", range=[0, top_y1], automargin=True)
+    else:
+        fig.update_layout(margin=dict(l=74, r=18, t=48, b=70), bargap=0.32)
+        fig.update_yaxes(tickprefix="R$ ", tickformat="~s", rangemode="tozero", automargin=True)
+
     fig.update_xaxes(type="category", tickangle=-35)
     return fig
 
@@ -235,10 +319,29 @@ def carregar_hierarquia_lojas() -> dict[str, dict[str, str]]:
             continue
         codigo = codigo.zfill(3)
         hierarquia[codigo] = {
-            campo: str(registro.get(campo, "") or "").strip()
-            for campo in ("estado", "distrito", "regiao")
+            "loja": str(registro.get("loja", "") or f"{codigo}").strip(),
+            **{
+                campo: str(registro.get(campo, "") or "").strip()
+                for campo in ("estado", "distrito", "regiao")
+            },
         }
     return hierarquia
+
+
+def usuario_atual() -> dict:
+    """Retorna a identidade autenticada na sessão atual."""
+    ident = st.session_state.get("aq_usuario")
+    if isinstance(ident, dict) and ident.get("usuario"):
+        return ident
+    return identidade_super_admin(ADMIN_USER or "admin")
+
+
+def empresas_ativas_base() -> list[str]:
+    """Obtém no servidor todas as empresas distintas do lote ativo de descontos."""
+    return [str(x[0]) for x in query("""
+        SELECT DISTINCT empresa FROM public.pdv_descontos_atuais
+        WHERE empresa IS NOT NULL ORDER BY 1
+    """)]
 
 
 def condicoes(ano, meses, lojas, origem, filtro_hierarquia_ativo=False) -> tuple[str, tuple]:
@@ -280,15 +383,26 @@ def adicionar_condicao(where: str, filtro: str) -> str:
 
 
 def filtros_dashboard(chave: str) -> tuple[str, tuple, dict]:
-    anos = [int(x[0]) for x in query("""
-        SELECT DISTINCT EXTRACT(YEAR FROM dta_movimento)::int
-        FROM public.pdv_descontos_atuais WHERE dta_movimento IS NOT NULL ORDER BY 1 DESC
-    """)]
-    lojas = [str(x[0]) for x in query("""
-        SELECT DISTINCT empresa FROM public.pdv_descontos_atuais
-        WHERE empresa IS NOT NULL ORDER BY 1
-    """)]
+    identidade = usuario_atual()
+    escopo_restrito = usuario_tem_escopo_restrito(identidade)
     hierarquia = carregar_hierarquia_lojas()
+    lojas = filtrar_empresas_autorizadas(empresas_ativas_base(), identidade, hierarquia)
+
+    if not escopo_restrito:
+        anos = [int(x[0]) for x in query("""
+            SELECT DISTINCT EXTRACT(YEAR FROM dta_movimento)::int
+            FROM public.pdv_descontos_atuais WHERE dta_movimento IS NOT NULL ORDER BY 1 DESC
+        """)]
+    elif lojas:
+        anos = [int(x[0]) for x in query("""
+            SELECT DISTINCT EXTRACT(YEAR FROM dta_movimento)::int
+            FROM public.pdv_descontos_atuais
+            WHERE dta_movimento IS NOT NULL AND empresa = ANY(%s)
+            ORDER BY 1 DESC
+        """, (list(lojas),))]
+    else:
+        anos = []
+
     metadados_disponiveis = [
         hierarquia[codigo_loja(loja)]
         for loja in lojas
@@ -391,20 +505,25 @@ def filtros_dashboard(chave: str) -> tuple[str, tuple, dict]:
                 help="Exibe somente regiões compatíveis com Estado e Distrito selecionados."
             )
 
-        if not metadados_disponiveis:
+        if not metadados_disponiveis and not escopo_restrito:
             st.caption("Para habilitar Estado, Distrito e Região, cadastre em lojas_hierarquia.json os códigos que aparecem no início do campo empresa da base.")
         enviado = st.button(
             "Aplicar filtros", type="primary", icon=":material/filter_alt:",
             key=f"{chave}_aplicar_filtros"
         )
 
+    # Garante que seleções antigas de lojas na sessão nunca excedam as lojas autorizadas.
+    lojas_validas_set = set(lojas)
+
     # As alterações nos campos atualizam as listas, mas só afetam os dados
     # do dashboard quando o usuário clica em Aplicar filtros.
     if enviado or chave_estado not in st.session_state:
+        if enviado:
+            st.session_state.pop("aq_pacote_det_pronto", None)
         st.session_state[chave_estado] = {
             "ano": ano,
             "mes": tuple(meses[nome] for nome in meses_sel),
-            "lojas": tuple(lojas_sel),
+            "lojas": tuple(l for l in lojas_sel if l in lojas_validas_set),
             "origem": origem,
             "estados": tuple(estados_sel),
             "distritos": tuple(distritos_sel),
@@ -424,12 +543,13 @@ def filtros_dashboard(chave: str) -> tuple[str, tuple, dict]:
     escopo.setdefault("estados", ())
     escopo.setdefault("distritos", ())
     escopo.setdefault("regioes", ())
+    escopo["lojas"] = tuple(l for l in escopo.get("lojas", ()) if l in lojas_validas_set)
 
-    filtro_hierarquia_ativo = bool(
+    filtro_geo_manual = bool(
         escopo["estados"] or escopo["distritos"] or escopo["regioes"]
     )
-    if filtro_hierarquia_ativo:
-        lojas_aplicadas = []
+    if filtro_geo_manual:
+        candidatas = []
         lojas_escolhidas = set(escopo["lojas"])
         for loja in lojas:
             metadados = hierarquia.get(codigo_loja(loja))
@@ -443,15 +563,20 @@ def filtros_dashboard(chave: str) -> tuple[str, tuple, dict]:
                 continue
             if lojas_escolhidas and loja not in lojas_escolhidas:
                 continue
-            lojas_aplicadas.append(loja)
-        lojas_aplicadas = tuple(lojas_aplicadas)
+            candidatas.append(loja)
+        candidatas_tupla = tuple(candidatas)
     else:
-        lojas_aplicadas = tuple(escopo["lojas"])
+        candidatas_tupla = tuple(escopo["lojas"])
 
+    lojas_aplicadas, exigir_filtro_fechado = restringir_selecao_empresas(
+        candidatas_tupla, lojas, escopo_restrito or filtro_geo_manual
+    )
     escopo["lojas_aplicadas"] = lojas_aplicadas
-    escopo["filtro_hierarquia_ativo"] = filtro_hierarquia_ativo
-    if filtro_hierarquia_ativo and not lojas_aplicadas:
-        st.warning("Nenhuma loja corresponde à combinação de Estado, Distrito, Região e Lojas. Confira o cadastro no JSON.")
+    escopo["filtro_hierarquia_ativo"] = exigir_filtro_fechado
+    if escopo_restrito and not lojas:
+        st.warning("Nenhuma unidade com registros na base atual corresponde ao seu escopo de acesso configurado.")
+    elif filtro_geo_manual and not lojas_aplicadas:
+        st.warning("Nenhuma loja corresponde à combinação de Estado, Distrito, Região e Lojas selecionada.")
     where, params = condicoes(
         escopo["ano"], escopo["mes"], escopo["lojas_aplicadas"],
         escopo["origem"], escopo["filtro_hierarquia_ativo"]
@@ -480,6 +605,7 @@ def definir_filtro_da_tabela(categoria: str, valor, nome: str | None = None) -> 
 def limpar_filtros_dashboard() -> None:
     """Limpa filtros do formulário das duas páginas e seleções cruzadas."""
     st.session_state.aq_filtros_cruzados = filtros_vazios()
+    st.session_state.pop("aq_pacote_det_pronto", None)
     st.session_state.ranking_criterio = 'Valor rebaixado (R$)'
     for pagina in ("geral", "mensal"):
         st.session_state[f"{pagina}_ano"] = "Todos"
@@ -598,11 +724,20 @@ def base_ativa() -> tuple | None:
 def cabecalho_base(lote: tuple) -> None:
     nome, linhas, publicado = lote
     quando = publicado.strftime("%d/%m/%Y %H:%M") if publicado else "Data não informada"
-    st.markdown(
-        f'<div class="aq-footnote"><span class="aq-pill">Base publicada</span> &nbsp;'
-        f'{escape(nome)} &nbsp;·&nbsp; {numero_br(linhas)} registros &nbsp;·&nbsp; {escape(quando)}</div>',
-        unsafe_allow_html=True,
-    )
+    identidade = usuario_atual()
+    if usuario_tem_escopo_restrito(identidade):
+        escopo_txt = resumo_escopo_usuario(identidade)
+        st.markdown(
+            f'<div class="aq-footnote"><span class="aq-pill">Base publicada</span> &nbsp;'
+            f'{escape(quando)} &nbsp;·&nbsp; <span class="aq-pill">{escape(escopo_txt)}</span></div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f'<div class="aq-footnote"><span class="aq-pill">Base publicada</span> &nbsp;'
+            f'{escape(nome)} &nbsp;·&nbsp; {numero_br(linhas)} registros &nbsp;·&nbsp; {escape(quando)}</div>',
+            unsafe_allow_html=True,
+        )
 
 
 
@@ -765,7 +900,10 @@ def visao_geral(lote: tuple) -> None:
         st.warning(f"Conciliação parcial: {len(conciliado['faltantes'])} combinações loja/mês sem ROB positiva. "
                    "Percentuais de períodos incompletos ficam indisponíveis.")
     elif not tem_rob:
-        st.info("A base ROB ainda não foi publicada. Vá em Administração → Importação ROB.")
+        if usuario_eh_admin(usuario_atual()):
+            st.info("A base ROB ainda não foi publicada. Vá em Administração → Importação ROB.")
+        else:
+            st.info("A base ROB ainda não foi publicada pela administração.")
 
     st.write("")
     col1, col2, col3, col4 = st.columns(4, gap="medium")
@@ -851,6 +989,11 @@ def visao_geral(lote: tuple) -> None:
         FROM public.pdv_descontos_atuais {onde_historico}
         GROUP BY 1 ORDER BY 1
     """, params_historico)
+    conciliado_historico = dados_conciliados(onde_historico, params_historico) if historico_rebaixas else {'meses': {}}
+    taxas_historico = tuple(
+        (mes, float(info['percentual']) if info['percentual'] is not None else None)
+        for mes, info in sorted(conciliado_historico['meses'].items())
+    )
 
     # Dois painéis irmãos: mesmo início vertical, proporção e altura mínima.
     # Os painéis são containers Streamlit reais, não divs HTML que englobam widgets.
@@ -891,13 +1034,13 @@ def visao_geral(lote: tuple) -> None:
             st.markdown(f'<div class="aq-panel-title aq-comparison-title">{escape(titulo_historico)}</div>',
                         unsafe_allow_html=True)
             with st.container(key='aq_comparison_history_info'):
-                st.markdown('<div class="aq-chart-helper">Valores mensais em R$ · período selecionado</div>',
+                st.markdown('<div class="aq-chart-helper">Valores mensais em R$ (barras) e % Desconto / ROB (linha) · período selecionado</div>',
                             unsafe_allow_html=True)
             if historico_rebaixas:
-                exibir_grafico('historico', st.session_state.aq_dark, historico_rebaixas)
+                exibir_grafico('historico', st.session_state.aq_dark, historico_rebaixas, taxas_historico)
             else:
                 vazio('Sem histórico de descontos', 'Não há movimentos para as lojas e o ano selecionados.')
-            st.caption('Histórico anual; respeita loja e origem, mas não restringe o mês.')
+            st.caption('Histórico anual')
 
     st.write('')
     secao('Análise de oportunidade de desconto sobre a ROB')
@@ -1043,43 +1186,599 @@ def visao_geral(lote: tuple) -> None:
     if not detalhes.open:
         return
     with detalhes:
-        aba_lojas, aba_produtos, aba_fiscais, aba_clientes = st.tabs(["Lojas", "Produtos", "Fiscais", "Clientes"], key="abas_detalhes", on_change="rerun")
+        base_denom = float(total or 0)
+
+        def _pct_num(val) -> float:
+            return (float(val or 0) / base_denom) if base_denom else 0.0
+
+        # Barra rápida para exportar o pacote consolidado das 4 dimensões em um único .xlsx
+        col_aviso_det, col_pacote_det = st.columns([3.2, 1.3], gap="small", vertical_alignment="center")
+        with col_aviso_det:
+            st.caption("Listagem integral, navegue entre páginas ou exporte em Excel.")
+        with col_pacote_det:
+            if st.session_state.get("aq_pacote_det_pronto"):
+                todas_prods_pkg = query(f"""
+                    SELECT COALESCE(NULLIF(TRIM(cod_produto), ''), '—'),
+                           COALESCE(NULLIF(TRIM(produto), ''), 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(*)
+                    FROM public.pdv_descontos_atuais {onde}
+                    GROUP BY 1, 2 ORDER BY 4 DESC, 3 DESC, 2 ASC
+                """, params)
+                todos_fiscais_pkg = query(f"""
+                    SELECT TRIM(fiscal_cx),
+                           COALESCE(empresa, 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(*)
+                    FROM public.pdv_descontos_atuais {condicao_fiscais}
+                    GROUP BY 1, 2 ORDER BY 4 DESC, 3 DESC, 1 ASC
+                """, params)
+                todos_clientes_pkg = query(f"""
+                    SELECT COALESCE(NULLIF(TRIM(cliente), ''), 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(DISTINCT (
+                               COALESCE(empresa, ''),
+                               COALESCE(dta_movimento::text, ''),
+                               COALESCE(caixa, ''),
+                               COALESCE(NULLIF(TRIM(nro_doc), ''), COALESCE(NULLIF(TRIM(cupom_coo), ''), linha_excel::text))
+                           )),
+                           COUNT(*)
+                    FROM public.pdv_descontos_atuais {onde}
+                    GROUP BY 1 ORDER BY 3 DESC, 4 DESC, 1 ASC
+                """, params)
+                specs_pkg = (
+                    {
+                        "titulo": "Lojas",
+                        "cabecalhos": ("#", "Loja", "Desconto (R$)", "Registros", "% do total"),
+                        "linhas": tuple(
+                            (i, lj, float(vl or 0), int(rg or 0), _pct_num(vl))
+                            for i, (lj, vl, rg) in enumerate(ranking, 1)
+                        ),
+                        "total": (
+                            None,
+                            f"TOTAL ({len(ranking)} lojas)",
+                            float(sum((d(x[1]) for x in ranking), Decimal(0))),
+                            int(sum(int(x[2] or 0) for x in ranking)),
+                            _pct_num(sum((d(x[1]) for x in ranking), Decimal(0))),
+                        ) if ranking else None,
+                        "formatos": ("#,##0", None, '"R$" #,##0.00', "#,##0", "0.00%"),
+                        "larguras": (8, 32, 20, 15, 14),
+                    },
+                    {
+                        "titulo": "Produtos",
+                        "cabecalhos": ("#", "Código", "Produto", "Quantidade", "Registros", "Desconto (R$)", "% do total"),
+                        "linhas": tuple(
+                            (i, cod, nm, float(qt or 0), int(rg or 0), float(vl or 0), _pct_num(vl))
+                            for i, (cod, nm, qt, vl, rg) in enumerate(todas_prods_pkg, 1)
+                        ),
+                        "total": (
+                            None,
+                            "—",
+                            f"TOTAL ({len(todas_prods_pkg)} produtos)",
+                            float(sum((d(x[2]) for x in todas_prods_pkg), Decimal(0))),
+                            int(sum(int(x[4] or 0) for x in todas_prods_pkg)),
+                            float(sum((d(x[3]) for x in todas_prods_pkg), Decimal(0))),
+                            _pct_num(sum((d(x[3]) for x in todas_prods_pkg), Decimal(0))),
+                        ) if todas_prods_pkg else None,
+                        "formatos": ("#,##0", None, None, "#,##0.00", "#,##0", '"R$" #,##0.00', "0.00%"),
+                        "larguras": (8, 14, 42, 16, 14, 20, 14),
+                    },
+                    {
+                        "titulo": "Fiscais",
+                        "cabecalhos": ("#", "Fiscal", "Loja", "Quantidade", "Registros", "Desconto (R$)", "% do total"),
+                        "linhas": tuple(
+                            (i, nm, lj, float(qt or 0), int(rg or 0), float(vl or 0), _pct_num(vl))
+                            for i, (nm, lj, qt, vl, rg) in enumerate(todos_fiscais_pkg, 1)
+                        ),
+                        "total": (
+                            None,
+                            f"TOTAL ({len(todos_fiscais_pkg)} fiscais)",
+                            "—",
+                            float(sum((d(x[2]) for x in todos_fiscais_pkg), Decimal(0))),
+                            int(sum(int(x[4] or 0) for x in todos_fiscais_pkg)),
+                            float(sum((d(x[3]) for x in todos_fiscais_pkg), Decimal(0))),
+                            _pct_num(sum((d(x[3]) for x in todos_fiscais_pkg), Decimal(0))),
+                        ) if todos_fiscais_pkg else None,
+                        "formatos": ("#,##0", None, None, "#,##0.00", "#,##0", '"R$" #,##0.00', "0.00%"),
+                        "larguras": (8, 36, 26, 16, 14, 20, 14),
+                    },
+                    {
+                        "titulo": "Clientes",
+                        "cabecalhos": ("#", "Cliente", "Quantidade", "Notas / Cupons", "Itens c/ desc.", "Desconto (R$)", "% do total"),
+                        "linhas": tuple(
+                            (i, nm, float(qt or 0), int(nf or 0), int(it or 0), float(vl or 0), _pct_num(vl))
+                            for i, (nm, qt, vl, nf, it) in enumerate(todos_clientes_pkg, 1)
+                        ),
+                        "total": (
+                            None,
+                            f"TOTAL ({len(todos_clientes_pkg)} clientes)",
+                            float(sum((d(x[1]) for x in todos_clientes_pkg), Decimal(0))),
+                            int(sum(int(x[3] or 0) for x in todos_clientes_pkg)),
+                            int(sum(int(x[4] or 0) for x in todos_clientes_pkg)),
+                            float(sum((d(x[2]) for x in todos_clientes_pkg), Decimal(0))),
+                            _pct_num(sum((d(x[2]) for x in todos_clientes_pkg), Decimal(0))),
+                        ) if todos_clientes_pkg else None,
+                        "formatos": ("#,##0", None, "#,##0.00", "#,##0", "#,##0", '"R$" #,##0.00', "0.00%"),
+                        "larguras": (8, 42, 16, 16, 16, 20, 14),
+                    },
+                )
+                pacote_bytes = gerar_excel_detalhamento_completo(specs_pkg)
+                carimbo_pkg = dt.datetime.now(ZoneInfo("America/Recife")).strftime("%Y%m%d_%H%M")
+                st.download_button(
+                    "Baixar pacote completo (4 abas)",
+                    data=pacote_bytes,
+                    file_name=f"detalhamento_completo_pdv_{carimbo_pkg}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    icon=":material/folder_zip:",
+                    width="stretch",
+                    on_click="ignore",
+                    key="dl_pacote_4_abas",
+                )
+            else:
+                if st.button(
+                    "Exportar todas as 4 abas (.xlsx)",
+                    icon=":material/table_view:",
+                    width="stretch",
+                    key="btn_prep_pacote_4_abas",
+                ):
+                    st.session_state["aq_pacote_det_pronto"] = True
+                    st.rerun()
+
+        aba_lojas, aba_produtos, aba_fiscais, aba_clientes = st.tabs(
+            ["Lojas", "Produtos", "Fiscais", "Clientes"], key="abas_detalhes", on_change="rerun"
+        )
         with aba_lojas:
             if aba_lojas.open:
-                tabela(
-                    [("loja", "Loja"), ("valor", "Desconto (R$)"), ("registros", "Registros")],
-                    [(loja, brl(valor), numero_br(n)) for loja, valor, n in ranking[:30]],
-                    numeros=(1, 2), fortes=(0, 1),
+                _fragmento_tabela_detalhamento(
+                    chave_aba="lojas",
+                    rotulo_entidade="lojas",
+                    titulo_aba_excel="Lojas",
+                    colunas_visuais=[
+                        ("rank", "#"), ("loja", "Loja"), ("valor", "Desconto (R$)"),
+                        ("registros", "Registros"), ("pct", "% do total"),
+                    ],
+                    registros_brutos=list(ranking),
+                    formatador_linha=lambda pos, x: (
+                        pos, x[0], brl(x[1]), numero_br(x[2]), percentual(x[1], total)
+                    ),
+                    calculador_totais=lambda itens: (
+                        "",
+                        f"TOTAL ({numero_br(len(itens))} lojas)",
+                        brl(sum((d(x[1]) for x in itens), Decimal(0))),
+                        numero_br(sum(int(x[2] or 0) for x in itens)),
+                        percentual(sum((d(x[1]) for x in itens), Decimal(0)), total),
+                    ),
+                    cabecalhos_excel=("#", "Loja", "Desconto (R$)", "Registros", "% do total"),
+                    formatador_excel=lambda pos, x: (
+                        pos, x[0], float(x[1] or 0), int(x[2] or 0), _pct_num(x[1])
+                    ),
+                    formatador_total_excel=lambda itens: (
+                        None,
+                        f"TOTAL ({len(itens)} lojas)",
+                        float(sum((d(x[1]) for x in itens), Decimal(0))),
+                        int(sum(int(x[2] or 0) for x in itens)),
+                        _pct_num(sum((d(x[1]) for x in itens), Decimal(0))),
+                    ),
+                    formatos_excel=("#,##0", None, '"R$" #,##0.00', "#,##0", "0.00%"),
+                    larguras_excel=(8, 32, 20, 15, 14),
+                    indices_busca=(0,),
+                    numeros_visuais=(0, 2, 3, 4),
+                    fortes_visuais=(1, 2),
                 )
         with aba_produtos:
             if aba_produtos.open:
-                tabela(
-                    [("produto", "Produto"), ("qtd", "Quantidade"), ("valor", "Desconto (R$)")],
-                    [(nome, numero_br(qtd, 2), brl(valor)) for _, nome, qtd, valor in produtos],
-                    numeros=(1, 2), fortes=(0, 2),
+                todos_produtos = query(f"""
+                    SELECT COALESCE(NULLIF(TRIM(cod_produto), ''), '—'),
+                           COALESCE(NULLIF(TRIM(produto), ''), 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(*)
+                    FROM public.pdv_descontos_atuais {onde}
+                    GROUP BY 1, 2
+                    ORDER BY 4 DESC, 3 DESC, 2 ASC
+                """, params)
+                _fragmento_tabela_detalhamento(
+                    chave_aba="produtos",
+                    rotulo_entidade="produtos",
+                    titulo_aba_excel="Produtos",
+                    colunas_visuais=[
+                        ("rank", "#"), ("cod", "Código"), ("produto", "Produto"),
+                        ("qtd", "Quantidade"), ("reg", "Registros"),
+                        ("valor", "Desconto (R$)"), ("pct", "% do total"),
+                    ],
+                    registros_brutos=list(todos_produtos),
+                    formatador_linha=lambda pos, x: (
+                        pos, x[0], x[1], numero_br(x[2], 2), numero_br(x[4]),
+                        brl(x[3]), percentual(x[3], total),
+                    ),
+                    calculador_totais=lambda itens: (
+                        "",
+                        "—",
+                        f"TOTAL ({numero_br(len(itens))} produtos)",
+                        numero_br(sum((d(x[2]) for x in itens), Decimal(0)), 2),
+                        numero_br(sum(int(x[4] or 0) for x in itens)),
+                        brl(sum((d(x[3]) for x in itens), Decimal(0))),
+                        percentual(sum((d(x[3]) for x in itens), Decimal(0)), total),
+                    ),
+                    cabecalhos_excel=("#", "Código", "Produto", "Quantidade", "Registros", "Desconto (R$)", "% do total"),
+                    formatador_excel=lambda pos, x: (
+                        pos, x[0], x[1], float(x[2] or 0), int(x[4] or 0), float(x[3] or 0), _pct_num(x[3])
+                    ),
+                    formatador_total_excel=lambda itens: (
+                        None,
+                        "—",
+                        f"TOTAL ({len(itens)} produtos)",
+                        float(sum((d(x[2]) for x in itens), Decimal(0))),
+                        int(sum(int(x[4] or 0) for x in itens)),
+                        float(sum((d(x[3]) for x in itens), Decimal(0))),
+                        _pct_num(sum((d(x[3]) for x in itens), Decimal(0))),
+                    ),
+                    formatos_excel=("#,##0", None, None, "#,##0.00", "#,##0", '"R$" #,##0.00', "0.00%"),
+                    larguras_excel=(8, 14, 42, 16, 14, 20, 14),
+                    indices_busca=(0, 1),
+                    numeros_visuais=(0, 3, 4, 5, 6),
+                    fortes_visuais=(2, 5),
                 )
         with aba_fiscais:
             if aba_fiscais.open:
-                tabela(
-                    [("fiscal", "Fiscal"), ("loja", "Loja"), ("qtd", "Quantidade"), ("valor", "Desconto (R$)")],
-                    [(nome, loja, numero_br(qtd, 2), brl(valor)) for nome, loja, qtd, valor in fiscais],
-                    numeros=(2, 3), fortes=(0, 3),
+                todos_fiscais = query(f"""
+                    SELECT TRIM(fiscal_cx),
+                           COALESCE(empresa, 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(*)
+                    FROM public.pdv_descontos_atuais {condicao_fiscais}
+                    GROUP BY 1, 2
+                    ORDER BY 4 DESC, 3 DESC, 1 ASC
+                """, params)
+                _fragmento_tabela_detalhamento(
+                    chave_aba="fiscais",
+                    rotulo_entidade="fiscais",
+                    titulo_aba_excel="Fiscais",
+                    colunas_visuais=[
+                        ("rank", "#"), ("fiscal", "Fiscal"), ("loja", "Loja"),
+                        ("qtd", "Quantidade"), ("reg", "Registros"),
+                        ("valor", "Desconto (R$)"), ("pct", "% do total"),
+                    ],
+                    registros_brutos=list(todos_fiscais),
+                    formatador_linha=lambda pos, x: (
+                        pos, x[0], x[1], numero_br(x[2], 2), numero_br(x[4]),
+                        brl(x[3]), percentual(x[3], total),
+                    ),
+                    calculador_totais=lambda itens: (
+                        "",
+                        f"TOTAL ({numero_br(len(itens))} fiscais)",
+                        "—",
+                        numero_br(sum((d(x[2]) for x in itens), Decimal(0)), 2),
+                        numero_br(sum(int(x[4] or 0) for x in itens)),
+                        brl(sum((d(x[3]) for x in itens), Decimal(0))),
+                        percentual(sum((d(x[3]) for x in itens), Decimal(0)), total),
+                    ),
+                    cabecalhos_excel=("#", "Fiscal", "Loja", "Quantidade", "Registros", "Desconto (R$)", "% do total"),
+                    formatador_excel=lambda pos, x: (
+                        pos, x[0], x[1], float(x[2] or 0), int(x[4] or 0), float(x[3] or 0), _pct_num(x[3])
+                    ),
+                    formatador_total_excel=lambda itens: (
+                        None,
+                        f"TOTAL ({len(itens)} fiscais)",
+                        "—",
+                        float(sum((d(x[2]) for x in itens), Decimal(0))),
+                        int(sum(int(x[4] or 0) for x in itens)),
+                        float(sum((d(x[3]) for x in itens), Decimal(0))),
+                        _pct_num(sum((d(x[3]) for x in itens), Decimal(0))),
+                    ),
+                    formatos_excel=("#,##0", None, None, "#,##0.00", "#,##0", '"R$" #,##0.00', "0.00%"),
+                    larguras_excel=(8, 36, 26, 16, 14, 20, 14),
+                    indices_busca=(0, 1),
+                    numeros_visuais=(0, 3, 4, 5, 6),
+                    fortes_visuais=(1, 5),
                 )
         with aba_clientes:
             if aba_clientes.open:
-                clientes = query(f"""
-                    SELECT COALESCE(NULLIF(TRIM(cliente),''),'Não informado'),
-                           COALESCE(SUM(vlr_desconto),0), COUNT(*)
+                todos_clientes = query(f"""
+                    SELECT COALESCE(NULLIF(TRIM(cliente), ''), 'Não informado'),
+                           COALESCE(SUM(quantidade), 0),
+                           COALESCE(SUM(vlr_desconto), 0),
+                           COUNT(DISTINCT (
+                               COALESCE(empresa, ''),
+                               COALESCE(dta_movimento::text, ''),
+                               COALESCE(caixa, ''),
+                               COALESCE(NULLIF(TRIM(nro_doc), ''), COALESCE(NULLIF(TRIM(cupom_coo), ''), linha_excel::text))
+                           )),
+                           COUNT(*)
                     FROM public.pdv_descontos_atuais {onde}
-                    GROUP BY 1 ORDER BY 2 DESC LIMIT 30
+                    GROUP BY 1
+                    ORDER BY 3 DESC, 4 DESC, 1 ASC
                 """, params)
-                tabela(
-                    [("cliente", "Cliente"), ("valor", "Desconto (R$)"), ("registros", "Registros")],
-                    [(nome, brl(valor), numero_br(qtd)) for nome, valor, qtd in clientes],
-                    numeros=(1, 2), fortes=(0, 1),
+                _fragmento_tabela_detalhamento(
+                    chave_aba="clientes",
+                    rotulo_entidade="clientes",
+                    titulo_aba_excel="Clientes",
+                    colunas_visuais=[
+                        ("rank", "#"), ("cliente", "Cliente"),
+                        ("qtd", "Quantidade"), ("notas", "Notas / Cupons"),
+                        ("itens", "Itens c/ desc."), ("valor", "Desconto (R$)"),
+                        ("pct", "% do total"),
+                    ],
+                    registros_brutos=list(todos_clientes),
+                    formatador_linha=lambda pos, x: (
+                        pos, x[0], numero_br(x[1], 2), numero_br(x[3]),
+                        numero_br(x[4]), brl(x[2]), percentual(x[2], total),
+                    ),
+                    calculador_totais=lambda itens: (
+                        "",
+                        f"TOTAL ({numero_br(len(itens))} clientes)",
+                        numero_br(sum((d(x[1]) for x in itens), Decimal(0)), 2),
+                        numero_br(sum(int(x[3] or 0) for x in itens)),
+                        numero_br(sum(int(x[4] or 0) for x in itens)),
+                        brl(sum((d(x[2]) for x in itens), Decimal(0))),
+                        percentual(sum((d(x[2]) for x in itens), Decimal(0)), total),
+                    ),
+                    cabecalhos_excel=("#", "Cliente", "Quantidade", "Notas / Cupons", "Itens c/ desc.", "Desconto (R$)", "% do total"),
+                    formatador_excel=lambda pos, x: (
+                        pos, x[0], float(x[1] or 0), int(x[3] or 0), int(x[4] or 0), float(x[2] or 0), _pct_num(x[2])
+                    ),
+                    formatador_total_excel=lambda itens: (
+                        None,
+                        f"TOTAL ({len(itens)} clientes)",
+                        float(sum((d(x[1]) for x in itens), Decimal(0))),
+                        int(sum(int(x[3] or 0) for x in itens)),
+                        int(sum(int(x[4] or 0) for x in itens)),
+                        float(sum((d(x[2]) for x in itens), Decimal(0))),
+                        _pct_num(sum((d(x[2]) for x in itens), Decimal(0))),
+                    ),
+                    formatos_excel=("#,##0", None, "#,##0.00", "#,##0", "#,##0", '"R$" #,##0.00', "0.00%"),
+                    larguras_excel=(8, 42, 16, 16, 16, 20, 14),
+                    indices_busca=(0,),
+                    numeros_visuais=(0, 2, 3, 4, 5, 6),
+                    fortes_visuais=(1, 5),
                 )
 
 
+def _escrever_aba_excel_detalhamento(
+    planilha,
+    titulo_aba: str,
+    cabecalhos: Sequence[str],
+    linhas_dados: Sequence[tuple],
+    linha_total: tuple | None,
+    formatos_colunas: Sequence[str | None],
+    larguras_colunas: Sequence[int],
+) -> None:
+    """Preenche e formata uma aba Excel executiva com sanitização contra Formula Injection."""
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    planilha.title = titulo_aba[:31]
+    planilha.sheet_view.showGridLines = False
+    planilha.append(list(cabecalhos))
+
+    def _celula_segura(valor):
+        if isinstance(valor, decimal.Decimal):
+            return float(valor)
+        if isinstance(valor, str):
+            return sanitizar_celula_excel(valor)
+        return valor
+
+    for registro in linhas_dados:
+        planilha.append([_celula_segura(v) for v in registro])
+    if linha_total is not None:
+        planilha.append([_celula_segura(v) for v in linha_total])
+
+    preenchimento_cab = PatternFill("solid", fgColor="103B49")
+    fonte_cab = Font(name="Aptos", bold=True, color="FFFFFF", size=10)
+    fonte_corpo = Font(name="Aptos", color="17313B", size=10)
+    alinhar_centro = Alignment(horizontal="center", vertical="center")
+
+    for celula in planilha[1]:
+        celula.fill = preenchimento_cab
+        celula.font = fonte_cab
+        celula.alignment = alinhar_centro
+    planilha.row_dimensions[1].height = 24
+
+    max_row = planilha.max_row
+    fim_dados = max_row - (1 if linha_total is not None else 0)
+    for idx_col, fmt in enumerate(formatos_colunas, start=1):
+        letra = get_column_letter(idx_col)
+        col_cells = planilha[letra]
+        for cel in col_cells[1:fim_dados]:
+            cel.font = fonte_corpo
+            if fmt:
+                cel.number_format = fmt
+        if linha_total is not None and max_row >= 2:
+            cel_tot = col_cells[max_row - 1]
+            cel_tot.fill = preenchimento_cab
+            cel_tot.font = fonte_cab
+            cel_tot.border = Border(top=Side(style="thin", color="103B49"))
+            if fmt:
+                cel_tot.number_format = fmt
+
+    if linha_total is not None:
+        planilha.row_dimensions[max_row].height = 23
+
+    for idx_col, largura in enumerate(larguras_colunas, start=1):
+        planilha.column_dimensions[get_column_letter(idx_col)].width = largura
+
+    if linhas_dados:
+        ultima_letra = get_column_letter(len(cabecalhos))
+        planilha.auto_filter.ref = f"A1:{ultima_letra}{len(linhas_dados) + 1}"
+    planilha.freeze_panes = "A2"
+
+
+@st.cache_data(max_entries=32, show_spinner=False)
+def gerar_excel_detalhamento_aba(
+    titulo_aba: str,
+    cabecalhos: tuple[str, ...],
+    linhas_dados: tuple[tuple, ...],
+    linha_total: tuple | None,
+    formatos_colunas: tuple[str | None, ...],
+    larguras_colunas: tuple[int, ...],
+) -> bytes:
+    """Gera arquivo .xlsx formatado contendo todos os registros da aba de detalhamento."""
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    _escrever_aba_excel_detalhamento(
+        wb.active, titulo_aba, cabecalhos, linhas_dados, linha_total, formatos_colunas, larguras_colunas
+    )
+    wb.properties.creator = "ÁQUILA"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def gerar_excel_detalhamento_completo(abas_especificacoes: tuple[dict, ...]) -> bytes:
+    """Gera um único arquivo .xlsx com as 4 abas completas (Lojas, Produtos, Fiscais e Clientes)."""
+    from io import BytesIO
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    for i, spec in enumerate(abas_especificacoes):
+        ws = wb.active if i == 0 else wb.create_sheet()
+        _escrever_aba_excel_detalhamento(
+            ws,
+            spec["titulo"],
+            spec["cabecalhos"],
+            spec["linhas"],
+            spec["total"],
+            spec["formatos"],
+            spec["larguras"],
+        )
+    wb.properties.creator = "ÁQUILA"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+@st.fragment
+def _fragmento_tabela_detalhamento(
+    chave_aba: str,
+    rotulo_entidade: str,
+    titulo_aba_excel: str,
+    colunas_visuais: list[tuple[str, str]],
+    registros_brutos: list[tuple],
+    formatador_linha,
+    calculador_totais,
+    cabecalhos_excel: tuple[str, ...],
+    formatador_excel,
+    formatador_total_excel,
+    formatos_excel: tuple[str | None, ...],
+    larguras_excel: tuple[int, ...],
+    indices_busca: tuple[int, ...],
+    numeros_visuais: tuple[int, ...],
+    fortes_visuais: tuple[int, ...],
+) -> None:
+    """Renderiza listagem integral com busca rápida, paginação leve e exportação Excel completa."""
+    if not registros_brutos:
+        vazio("Nenhum registro disponível", "Os filtros selecionados não retornaram resultados.")
+        return
+
+    c_busca, c_tam, c_pag, c_dl = st.columns([2.1, 0.95, 0.85, 1.35], gap="small", vertical_alignment="bottom")
+    with c_busca:
+        termo = st.text_input(
+            f"Buscar em {rotulo_entidade}",
+            placeholder="Digite nome ou código para filtrar...",
+            icon=":material/search:",
+            key=f"det_busca_{chave_aba}",
+        ).strip().lower()
+
+    if termo:
+        filtrados = [
+            item for item in registros_brutos
+            if any(termo in str(item[idx] or "").lower() for idx in indices_busca)
+        ]
+    else:
+        filtrados = registros_brutos
+
+    with c_tam:
+        opcoes_tam = [100, 250, 500, "Todos"]
+        tam_pagina = st.selectbox(
+            "Linhas por página",
+            opcoes_tam,
+            index=0,
+            key=f"det_tam_{chave_aba}",
+        )
+
+    total_itens = len(filtrados)
+    if tam_pagina == "Todos" or total_itens <= int(tam_pagina):
+        total_paginas = 1
+        pagina_atual = 1
+        fatia = filtrados
+        inicio_idx = 1
+    else:
+        passo = int(tam_pagina)
+        total_paginas = max(1, (total_itens + passo - 1) // passo)
+        chave_pag = f"det_pag_{chave_aba}"
+        if st.session_state.get(chave_pag, 1) > total_paginas:
+            st.session_state[chave_pag] = 1
+        with c_pag:
+            pagina_atual = int(st.number_input(
+                f"Página (de {total_paginas})",
+                min_value=1,
+                max_value=total_paginas,
+                step=1,
+                key=chave_pag,
+            ))
+        ini = (pagina_atual - 1) * passo
+        fatia = filtrados[ini:ini + passo]
+        inicio_idx = ini + 1
+
+    if total_paginas == 1:
+        with c_pag:
+            st.text_input("Página", value="1 de 1", disabled=True, key=f"det_pag_fixa_{chave_aba}")
+
+    totais_visuais = calculador_totais(filtrados) if filtrados else None
+    linhas_excel = tuple(formatador_excel(pos, item) for pos, item in enumerate(filtrados, start=1))
+    total_excel = formatador_total_excel(filtrados) if filtrados else None
+    bytes_xlsx = gerar_excel_detalhamento_aba(
+        titulo_aba_excel,
+        cabecalhos_excel,
+        linhas_excel,
+        total_excel,
+        formatos_excel,
+        larguras_excel,
+    ) if filtrados else b""
+
+    carimbo = dt.datetime.now(ZoneInfo("America/Recife")).strftime("%Y%m%d_%H%M")
+    rotulo_dl = f"Baixar Excel ({numero_br(total_itens)})"
+    with c_dl:
+        st.download_button(
+            rotulo_dl,
+            data=bytes_xlsx,
+            file_name=f"detalhamento_{chave_aba}_{carimbo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            icon=":material/download:",
+            type="primary",
+            width="stretch",
+            disabled=not filtrados,
+            on_click="ignore",
+            key=f"det_dl_{chave_aba}",
+        )
+
+    if not filtrados:
+        vazio("Nenhum item corresponde à busca", "Limpe ou altere o termo pesquisado acima.")
+        return
+
+    fim_idx = inicio_idx + len(fatia) - 1
+    resumo_pag = (
+        f"Exibindo {numero_br(inicio_idx)}–{numero_br(fim_idx)} de **{numero_br(total_itens)}** {rotulo_entidade}"
+        if total_paginas > 1
+        else f"Exibindo todos os **{numero_br(total_itens)}** {rotulo_entidade}"
+    )
+    st.caption(f"{resumo_pag} · A exportação Excel inclui todos os {numero_br(total_itens)} registros listados.")
+
+    linhas_visuais = [formatador_linha(pos, item) for pos, item in enumerate(fatia, start=inicio_idx)]
+    tabela(
+        colunas_visuais,
+        linhas_visuais,
+        totais_visuais,
+        numeros=numeros_visuais,
+        fortes=fortes_visuais,
+    )
 def gerar_excel_evolucao_loja_mes(linhas: list[dict], totalizador: dict) -> bytes:
     """Gera a planilha detalhada com valores numéricos e totalizador."""
     from io import BytesIO
@@ -1345,9 +2044,490 @@ def evolucao_mensal(lote: tuple) -> None:
                     for cod,mes,motivo in conciliado['faltantes'][:100]])
 
 
+def catalogo_opcoes_escopo() -> dict:
+    """Monta catálogo de Regiões, Distritos e Lojas para configuração de acessos."""
+    hierarquia = carregar_hierarquia_lojas()
+    regioes = sorted({m["regiao"] for m in hierarquia.values() if m.get("regiao")})
+    distritos = sorted({m["distrito"] for m in hierarquia.values() if m.get("distrito")})
+    mapa_lojas: dict[str, str] = {}
+    nomes_curtos: dict[str, str] = {}
+    for cod, meta in sorted(hierarquia.items()):
+        nome_loja = meta.get("loja") or cod
+        nomes_curtos[cod] = nome_loja
+        detalhe_geo = " · ".join(x for x in (meta.get("estado"), meta.get("distrito")) if x)
+        mapa_lojas[cod] = f"{nome_loja} ({detalhe_geo})" if detalhe_geo else nome_loja
+
+    try:
+        empresas = empresas_ativas_base()
+    except Exception:
+        empresas = []
+    for emp in empresas:
+        cod = codigo_loja(emp)
+        if cod not in mapa_lojas:
+            nomes_curtos[cod] = emp
+            mapa_lojas[cod] = emp
+
+    return {
+        "hierarquia": hierarquia,
+        "regioes": regioes,
+        "distritos": distritos,
+        "lojas_codigos": sorted(mapa_lojas.keys()),
+        "mapa_lojas": mapa_lojas,
+        "nomes_curtos": nomes_curtos,
+    }
+
+
+def _seletor_escopo_formulario(perfil: str, catalogo: dict, chave_prefixo: str, padrao: tuple[str, ...] = ()) -> list[str]:
+    """Renderiza os controles de filtro pré-configurado conforme o nível de acesso selecionado."""
+    tipo = PERFIS[perfil]["tipo_escopo"]
+    hierarquia = catalogo["hierarquia"]
+
+    if tipo == "rede":
+        if perfil == "admin":
+            st.info("Escopo: **Rede inteira** (todas as lojas) + acesso completo à área de **Administração**.")
+        else:
+            st.info("Escopo: **Rede inteira** (todas as lojas), com acesso somente leitura aos painéis analíticos.")
+        return []
+
+    if tipo == "regiao":
+        opcoes = catalogo["regioes"]
+        valores_iniciais = [v for v in padrao if v in opcoes]
+        selecionadas = st.multiselect(
+            "Filtro pré-configurado · Região(ões)",
+            opcoes,
+            default=valores_iniciais,
+            on_change="ignore",
+            placeholder="Selecione uma ou mais regiões",
+            key=f"{chave_prefixo}_regiao",
+        )
+        st.caption(f"{len(opcoes)} regiões disponíveis no cadastro geográfico ({len(hierarquia)} lojas mapeadas).")
+        return list(selecionadas)
+
+    if tipo == "distrito":
+        opcoes = catalogo["distritos"]
+        valores_iniciais = [v for v in padrao if v in opcoes]
+        selecionados = st.multiselect(
+            "Filtro pré-configurado · Distrito(s)",
+            opcoes,
+            default=valores_iniciais,
+            on_change="ignore",
+            placeholder="Selecione um ou mais distritos",
+            key=f"{chave_prefixo}_distrito",
+        )
+        st.caption(f"{len(opcoes)} distritos disponíveis no cadastro geográfico ({len(hierarquia)} lojas mapeadas).")
+        return list(selecionados)
+
+    opcoes_lojas = catalogo["lojas_codigos"]
+    mapa_lojas = catalogo["mapa_lojas"]
+    valores_iniciais = [v for v in padrao if v in opcoes_lojas]
+    selecionadas_lojas = st.multiselect(
+        "Filtro pré-configurado · Loja(s)",
+        opcoes_lojas,
+        default=valores_iniciais,
+        on_change="ignore",
+        format_func=lambda cod: mapa_lojas.get(cod, cod),
+        placeholder="Selecione uma ou mais lojas",
+        key=f"{chave_prefixo}_loja",
+    )
+    st.caption(f"{len(opcoes_lojas)} lojas disponíveis para vínculo direto.")
+    return list(selecionadas_lojas)
+
+
+def _formatar_escopo_tabela(usuario_item: dict, nomes_curtos: dict[str, str]) -> str:
+    tipo = usuario_item["tipo_escopo"]
+    valores = usuario_item["valores_escopo"]
+    if tipo == "rede":
+        return "Rede inteira"
+    if tipo == "loja":
+        itens = [nomes_curtos.get(cod, cod) for cod in valores]
+    else:
+        itens = list(valores)
+    rotulo = {"regiao": "Região", "distrito": "Distrito", "loja": "Loja"}.get(tipo, tipo)
+    texto = ", ".join(itens[:3])
+    if len(itens) > 3:
+        texto += f" (+{len(itens) - 3})"
+    return f"{rotulo}: {texto}"
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cache_tabela_usuarios_ok() -> bool:
+    return tabela_usuarios_instalada(DB_URL)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cache_listar_usuarios() -> list[dict]:
+    return listar_usuarios(DB_URL)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cache_listar_auditoria_usuarios(limite: int = 30) -> list[tuple]:
+    return listar_auditoria_usuarios(DB_URL, limite=limite)
+
+
+def _limpar_cache_acessos() -> None:
+    _cache_tabela_usuarios_ok.clear()
+    _cache_listar_usuarios.clear()
+    _cache_listar_auditoria_usuarios.clear()
+
+
+@st.fragment
+def _fragmento_criar_acesso(catalogo: dict, autor_acao: str) -> None:
+    """Fragmento isolado: alterar o nível reexecuta só este card, sem ir ao banco."""
+    versao_form = st.session_state.setdefault("aq_form_usr_v", 0)
+    with st.container(border=True):
+        st.markdown('<div class="aq-section-title">Criar novo acesso</div>', unsafe_allow_html=True)
+        st.caption(
+            "Defina o nível de visualização pré-configurado do usuário. Perfis de Região, Distrito e Loja "
+            "enxergam exclusivamente os indicadores, rankings e exportações das unidades vinculadas."
+        )
+        c1, c2, c3 = st.columns([1.1, 1.3, 1.4], gap="medium")
+        with c1:
+            novo_login = st.text_input(
+                "Login do usuário",
+                placeholder="ex: maria.silva",
+                on_change="ignore",
+                key=f"novo_usr_login_{versao_form}",
+            )
+        with c2:
+            novo_nome = st.text_input(
+                "Nome de exibição",
+                placeholder="ex: Maria Silva",
+                on_change="ignore",
+                key=f"novo_usr_nome_{versao_form}",
+            )
+        with c3:
+            novo_perfil = st.selectbox(
+                "Nível de visualização",
+                list(PERFIS.keys()),
+                format_func=lambda k: PERFIS[k]["rotulo"],
+                key=f"novo_usr_perfil_{versao_form}",
+            )
+
+        novos_valores_escopo = _seletor_escopo_formulario(
+            novo_perfil, catalogo, chave_prefixo=f"novo_usr_escopo_{versao_form}"
+        )
+
+        min_chars = 12 if novo_perfil == "admin" else 8
+        s1, s2 = st.columns(2, gap="medium")
+        with s1:
+            nova_senha = st.text_input(
+                f"Senha inicial (mínimo {min_chars} caracteres)",
+                type="password",
+                on_change="ignore",
+                key=f"novo_usr_senha_{versao_form}",
+            )
+        with s2:
+            nova_senha_conf = st.text_input(
+                "Confirmar senha inicial",
+                type="password",
+                on_change="ignore",
+                key=f"novo_usr_senha2_{versao_form}",
+            )
+
+        if st.button("Criar acesso", type="primary", icon=":material/person_add:", key="btn_criar_acesso"):
+            try:
+                criado = criar_usuario(
+                    DB_URL,
+                    novo_login,
+                    novo_nome,
+                    novo_perfil,
+                    novos_valores_escopo,
+                    nova_senha,
+                    nova_senha_conf,
+                    realizado_por=autor_acao,
+                    admin_master=ADMIN_USER,
+                )
+                _limpar_cache_acessos()
+                st.session_state["aq_form_usr_v"] = versao_form + 1
+                st.session_state["aq_aviso_acessos"] = f"Usuário '{criado}' criado com sucesso."
+                LOG.info("Usuário '%s' criado por '%s' (perfil=%s)", criado, autor_acao, novo_perfil)
+                st.rerun(scope="app")
+            except ValueError as erro:
+                st.error(str(erro))
+            except Exception:
+                LOG.exception("Erro interno ao criar usuário")
+                st.error("Falha interna ao salvar o novo usuário no banco.")
+
+
+@st.fragment
+def _fragmento_gerenciar_acesso(usuarios: list[dict], catalogo: dict, autor_acao: str) -> None:
+    """Fragmento isolado dentro do expander: interações locais não recarregam a página nem o banco."""
+    mapa_por_login = {u["usuario"]: u for u in usuarios}
+    login_sel = st.selectbox(
+        "Selecione o usuário",
+        list(mapa_por_login.keys()),
+        format_func=lambda lg: f"{lg} — {mapa_por_login[lg]['nome']} ({'Ativo' if mapa_por_login[lg]['ativo'] else 'Inativo'})",
+        key="gerenciar_usr_login",
+    )
+    alvo = mapa_por_login[login_sel]
+    perfis_chaves = list(PERFIS.keys())
+    idx_perfil = perfis_chaves.index(alvo["perfil"]) if alvo["perfil"] in perfis_chaves else 0
+
+    aba_escopo, aba_senha, aba_excluir = st.tabs(
+        ["Nível, escopo e status", "Redefinir senha", "Excluir acesso"]
+    )
+    with aba_escopo:
+        e1, e2 = st.columns([1.2, 1.4], gap="medium")
+        with e1:
+            edit_nome = st.text_input(
+                "Nome de exibição",
+                value=alvo["nome"],
+                on_change="ignore",
+                key=f"edit_usr_nome_{login_sel}",
+            )
+        with e2:
+            edit_perfil = st.selectbox(
+                "Nível de visualização",
+                perfis_chaves,
+                index=idx_perfil,
+                format_func=lambda k: PERFIS[k]["rotulo"],
+                key=f"edit_usr_perfil_{login_sel}",
+            )
+
+        padrao_escopo = alvo["valores_escopo"] if PERFIS[edit_perfil]["tipo_escopo"] == alvo["tipo_escopo"] else ()
+        edit_escopo = _seletor_escopo_formulario(
+            edit_perfil,
+            catalogo,
+            chave_prefixo=f"edit_usr_escopo_{login_sel}",
+            padrao=padrao_escopo,
+        )
+
+        b1, b2 = st.columns([1.4, 1], gap="small")
+        with b1:
+            if st.button(
+                "Salvar alterações de nível e escopo",
+                type="primary",
+                icon=":material/save:",
+                width="stretch",
+                key=f"btn_salvar_usr_{login_sel}",
+            ):
+                try:
+                    atualizar_usuario_escopo(
+                        DB_URL,
+                        login_sel,
+                        edit_nome,
+                        edit_perfil,
+                        edit_escopo,
+                        realizado_por=autor_acao,
+                        admin_master=ADMIN_USER,
+                    )
+                    _limpar_cache_acessos()
+                    st.session_state["aq_aviso_acessos"] = f"Escopo e perfil de '{login_sel}' atualizados."
+                    st.rerun(scope="app")
+                except ValueError as erro:
+                    st.error(str(erro))
+                except Exception:
+                    LOG.exception("Erro ao atualizar escopo do usuário %s", login_sel)
+                    st.error("Falha interna ao atualizar o cadastro do usuário.")
+        with b2:
+            novo_status = not alvo["ativo"]
+            rotulo_status = "Reativar acesso" if novo_status else "Desativar acesso"
+            icone_status = ":material/check_circle:" if novo_status else ":material/block:"
+            if st.button(
+                rotulo_status,
+                type="secondary",
+                icon=icone_status,
+                width="stretch",
+                key=f"btn_status_usr_{login_sel}",
+            ):
+                try:
+                    alterar_status_usuario(DB_URL, login_sel, novo_status, realizado_por=autor_acao)
+                    _limpar_cache_acessos()
+                    estado_txt = "reativado" if novo_status else "desativado"
+                    st.session_state["aq_aviso_acessos"] = f"Usuário '{login_sel}' {estado_txt}."
+                    st.rerun(scope="app")
+                except ValueError as erro:
+                    st.error(str(erro))
+                except Exception:
+                    LOG.exception("Erro ao alterar status do usuário %s", login_sel)
+                    st.error("Falha interna ao alterar o status do usuário.")
+
+    with aba_senha:
+        min_redef = 12 if alvo["perfil"] == "admin" else 8
+        with st.form(f"form_redef_senha_{login_sel}", border=False):
+            r1, r2 = st.columns(2, gap="medium")
+            with r1:
+                redef_s1 = st.text_input(
+                    f"Nova senha (mínimo {min_redef} caracteres)",
+                    type="password",
+                    key=f"redef_s1_{login_sel}",
+                )
+            with r2:
+                redef_s2 = st.text_input(
+                    "Confirmar nova senha",
+                    type="password",
+                    key=f"redef_s2_{login_sel}",
+                )
+            enviar_senha = st.form_submit_button("Atualizar senha", icon=":material/key:", type="primary")
+        if enviar_senha:
+            try:
+                redefinir_senha_usuario(
+                    DB_URL, login_sel, alvo["perfil"], redef_s1, redef_s2, realizado_por=autor_acao
+                )
+                _limpar_cache_acessos()
+                st.session_state["aq_aviso_acessos"] = f"Senha de '{login_sel}' redefinida com sucesso."
+                st.rerun(scope="app")
+            except ValueError as erro:
+                st.error(str(erro))
+            except Exception:
+                LOG.exception("Erro ao redefinir senha de %s", login_sel)
+                st.error("Falha interna ao redefinir a senha.")
+
+    with aba_excluir:
+        st.caption("A exclusão remove definitivamente o login do banco. Para bloqueio reversível, use 'Desativar acesso'.")
+        confirma_exc = st.checkbox(
+            f"Confirmo a exclusão permanente do acesso '{login_sel}'",
+            key=f"conf_exc_{login_sel}",
+        )
+        if st.button(
+            "Excluir usuário permanentemente",
+            disabled=not confirma_exc,
+            icon=":material/delete_forever:",
+            key=f"btn_exc_{login_sel}",
+        ):
+            try:
+                excluir_usuario(DB_URL, login_sel, realizado_por=autor_acao)
+                _limpar_cache_acessos()
+                st.session_state["aq_aviso_acessos"] = f"Usuário '{login_sel}' removido."
+                st.rerun(scope="app")
+            except ValueError as erro:
+                st.error(str(erro))
+            except Exception:
+                LOG.exception("Erro ao excluir usuário %s", login_sel)
+                st.error("Falha interna ao excluir o usuário.")
+
+
+def painel_acessos_seguranca() -> None:
+    """Interface administrativa para criar, editar e auditar acessos por escopo."""
+    aviso_salvo = st.session_state.pop("aq_aviso_acessos", None)
+    if aviso_salvo:
+        st.success(aviso_salvo)
+
+    if not _cache_tabela_usuarios_ok():
+        with st.container(border=True):
+            st.markdown('<div class="aq-section-title">Inicialização do controle de acessos</div>', unsafe_allow_html=True)
+            st.warning(
+                "A tabela `public.pdv_usuarios` ainda não foi encontrada no Supabase. "
+                "Inicialize a estrutura abaixo ou execute o script `sql/004_usuarios_rbac.sql` no SQL Editor."
+            )
+            if st.button("Criar estrutura de acessos no banco agora", type="primary", icon=":material/database:"):
+                try:
+                    inicializar_schema_usuarios(DB_URL)
+                    _limpar_cache_acessos()
+                    st.session_state["aq_aviso_acessos"] = "Estrutura de controle de acessos inicializada com sucesso."
+                    st.rerun()
+                except Exception:
+                    LOG.exception("Falha ao inicializar schema de usuários")
+                    st.error(
+                        "Não foi possível criar as tabelas automaticamente com a credencial atual. "
+                        "Execute o arquivo `sql/004_usuarios_rbac.sql` no SQL Editor do Supabase."
+                    )
+        return
+
+    autor_acao = usuario_atual()["usuario"]
+    usuarios = _cache_listar_usuarios()
+    catalogo = catalogo_opcoes_escopo()
+
+    ativos = sum(1 for u in usuarios if u["ativo"])
+    restritos = sum(1 for u in usuarios if u["ativo"] and u["tipo_escopo"] != "rede")
+    admins_banco = sum(1 for u in usuarios if u["ativo"] and u["perfil"] == "admin")
+
+    k1, k2, k3, k4 = st.columns(4, gap="medium")
+    with k1:
+        kpi("Usuários cadastrados", numero_br(len(usuarios)), f"{numero_br(ativos)} Acessos Ativos")
+    with k2:
+        kpi("Acessos com filtro", numero_br(restritos), "Região, Distrito ou Loja", "orange")
+    with k3:
+        kpi("Administradores", numero_br(admins_banco + 1), "Incluindo Gerenciadores)", "blue")
+    with k4:
+        kpi("Isolamento de dados", "Ativo (SQL)", "Aplicado no servidor por sessão")
+
+    st.write("")
+    _fragmento_criar_acesso(catalogo, autor_acao)
+
+    st.write("")
+    with st.container(border=True):
+        st.markdown('<div class="aq-section-title">Acessos cadastrados</div>', unsafe_allow_html=True)
+        if usuarios:
+            linhas_tabela = [
+                (
+                    u["usuario"],
+                    u["nome"],
+                    PERFIS.get(u["perfil"], {}).get("curto", u["perfil"]),
+                    _formatar_escopo_tabela(u, catalogo["nomes_curtos"]),
+                    "Ativo" if u["ativo"] else "Inativo",
+                    u["atualizado_em"].strftime("%d/%m/%Y %H:%M") if u["atualizado_em"] else "—",
+                )
+                for u in usuarios
+            ]
+            tabela(
+                [
+                    ("login", "Login"),
+                    ("nome", "Nome"),
+                    ("nivel", "Nível"),
+                    ("escopo", "Filtro pré-configurado"),
+                    ("status", "Status"),
+                    ("atualizado", "Atualizado em"),
+                ],
+                linhas_tabela,
+                fortes=(0, 2),
+            )
+        else:
+            vazio(
+                "Nenhum acesso individual cadastrado",
+                "Utilize o formulário acima para criar acessos por Loja, Distrito, Região ou Diretoria.",
+            )
+
+    if usuarios:
+        exp_gerenciar = st.expander(
+            "Gerenciar acesso existente",
+            expanded=False,
+            icon=":material/manage_accounts:",
+            key="exp_gerenciar_acesso",
+            on_change="rerun",
+        )
+        if exp_gerenciar.open:
+            with exp_gerenciar:
+                _fragmento_gerenciar_acesso(usuarios, catalogo, autor_acao)
+
+    exp_auditoria = st.expander(
+        "Histórico recente de auditoria de acessos",
+        expanded=False,
+        icon=":material/history:",
+        key="exp_auditoria_acessos",
+        on_change="rerun",
+    )
+    if exp_auditoria.open:
+        with exp_auditoria:
+            auditoria = _cache_listar_auditoria_usuarios(limite=30)
+            if auditoria:
+                tabela(
+                    [
+                        ("quando", "Data/Hora"),
+                        ("acao", "Ação"),
+                        ("alvo", "Usuário alvo"),
+                        ("autor", "Realizado por"),
+                        ("detalhes", "Detalhes"),
+                    ],
+                    [
+                        (
+                            item[0].strftime("%d/%m/%Y %H:%M") if item[0] else "—",
+                            item[1],
+                            item[2],
+                            item[3],
+                            item[4],
+                        )
+                        for item in auditoria
+                    ],
+                    fortes=(1, 2),
+                )
+            else:
+                vazio("Sem registros de auditoria", "Nenhuma alteração de acesso foi registrada ainda.")
+
+
 def administracao() -> None:
-    titulo("Administração", "Gerencie separadamente as bases de descontos, ROB e as metas da rede.", "AMBIENTE RESTRITO")
-    aba_base, aba_rob, aba_meta, aba_sistema = st.tabs(["Importação de descontos", "Importação ROB", "Meta da rede", "Segurança"], key="abas_admin", on_change="rerun")
+    titulo("Administração", "Gerencie as bases de descontos, ROB, metas da rede e controle de acessos.", "AMBIENTE RESTRITO")
+    aba_base, aba_rob, aba_meta, aba_sistema = st.tabs(["Importação de descontos", "Importação ROB", "Meta da rede", "Acessos e segurança"], key="abas_admin", on_change="rerun")
     with aba_base:
         if aba_base.open:
             with st.container(border=True):
@@ -1429,6 +2609,7 @@ def administracao() -> None:
                                             value=float(atual), step=0.01, format="%.2f")
                 if st.button("Salvar meta para este mês", type="primary"):
                     mes = dt.datetime.now(ZoneInfo("America/Recife")).date().replace(day=1)
+                    autor_meta = usuario_atual()["usuario"]
                     with psycopg.connect(DB_URL) as con:
                         with con.cursor() as cur:
                             cur.execute("SELECT percentual FROM public.pdv_metas WHERE mes_vigencia=%s FOR UPDATE", (mes,))
@@ -1440,13 +2621,13 @@ def administracao() -> None:
                                     percentual=EXCLUDED.percentual,
                                     alterado_por=EXCLUDED.alterado_por,
                                     atualizado_em=now()
-                            """, (mes, decimal.Decimal(str(nova_meta)), ADMIN_USER))
+                            """, (mes, decimal.Decimal(str(nova_meta)), autor_meta))
                             cur.execute("""
                                 INSERT INTO public.pdv_auditoria_metas
                                     (mes_vigencia, percentual_anterior, percentual_novo, alterado_por)
                                 VALUES(%s,%s,%s,%s)
                             """, (mes, anterior[0] if anterior else None,
-                                  decimal.Decimal(str(nova_meta)), ADMIN_USER))
+                                  decimal.Decimal(str(nova_meta)), autor_meta))
                     st.cache_data.clear()
                     st.success("Meta salva. O histórico dos meses anteriores foi preservado.")
                     st.rerun()
@@ -1464,18 +2645,50 @@ def administracao() -> None:
                 )
     with aba_sistema:
         if aba_sistema.open:
-            with st.container(border=True):
-                st.markdown('<div class="aq-section-title">Status de segurança</div>', unsafe_allow_html=True)
-                st.info("Esta etapa do projeto usa login administrativo provisório. Os acessos Gerente, Distrital e Diretor e o cadastro de usuários ainda não estão implementados.")
-                st.markdown("**Credenciais:** armazenadas apenas em `.streamlit/secrets.toml` ou nos Secrets da hospedagem.")
-                st.markdown("**Supabase:** as consultas são executadas no servidor; nunca exponha a URL de banco nas telas ou no repositório.")
-                st.markdown("**Próxima etapa:** autorização por loja/distrito na consulta SQL, controle de sessão e gerenciamento de usuários.")
+            painel_acessos_seguranca()
 
 
 @st.cache_resource
 def controlador_login() -> ControladorTentativasLogin:
     """Mantém contador de tentativas por processo para bloquear força bruta."""
     return ControladorTentativasLogin()
+
+
+def autenticar_credenciais(usuario: str, senha: str) -> dict | None:
+    """Autentica Super Admin (Secrets) ou usuário do banco mantendo custo constante de PBKDF2."""
+    if autenticar_admin(usuario, senha, ADMIN_USER, ADMIN_PASSWORD_HASH, simular_se_diferente=False):
+        return identidade_super_admin(ADMIN_USER)
+    return autenticar_usuario_banco(DB_URL, usuario, senha)
+
+
+def sincronizar_identidade_sessao() -> None:
+    """Revalida periodicamente usuários do banco para aplicar revogações ou mudanças de escopo."""
+    ident = st.session_state.get("aq_usuario")
+    if not isinstance(ident, dict) or ident.get("origem_auth") != "banco":
+        return
+    agora = time.monotonic()
+    ultima = float(st.session_state.get("aq_revalidado_em") or 0.0)
+    if (agora - ultima) < 60.0:
+        return
+    try:
+        atualizada = carregar_identidade_ativa(DB_URL, str(ident.get("usuario", "")))
+    except psycopg.Error:
+        # Mantém a sessão atual em caso de oscilação transitória de rede.
+        return
+    if atualizada is None:
+        encerrar_sessao(st.session_state)
+        st.rerun()
+    mudou_escopo = (
+        atualizada.get("perfil") != ident.get("perfil")
+        or atualizada.get("tipo_escopo") != ident.get("tipo_escopo")
+        or atualizada.get("valores_escopo") != ident.get("valores_escopo")
+    )
+    st.session_state["aq_usuario"] = atualizada
+    st.session_state["aq_revalidado_em"] = agora
+    if mudou_escopo:
+        limpar_filtros_dashboard()
+        if not usuario_eh_admin(atualizada) and st.session_state.get("aq_pagina") == "administracao":
+            st.session_state.aq_pagina = "geral"
 
 
 if not DB_URL or not ADMIN_USER or not ADMIN_PASSWORD_HASH:
@@ -1492,11 +2705,11 @@ if not sessao_valida(st.session_state):
                         '<h1 class="aq-login-title">Clareza nos dados.<br>Precisão nas decisões.</h1>'
                         '<p class="aq-subtitle">Uma visão integrada dos descontos da rede, '
                         'com indicadores por loja, produto e período.</p>'
-                        '<div class="aq-login-features">Visão executiva / Evolução mensal / Gestão da base</div>',
+                        '<div class="aq-login-features">Visão executiva / Evolução mensal / Escopo por perfil</div>',
                         unsafe_allow_html=True)
         with acesso:
             with st.container(border=True, key="login_card"):
-                st.caption("ÁREA ADMINISTRATIVA")
+                st.caption("ACESSO CORPORATIVO")
                 st.subheader("Bem-vindo ao PDV Analytics")
                 st.write("Entre com suas credenciais para acessar o painel.")
                 with st.form("login_admin", border=False):
@@ -1510,22 +2723,41 @@ if not sessao_valida(st.session_state):
                     if bloqueio > 0:
                         LOG.warning("Tentativa de login bloqueada por rate limit (ip=%s, restante=%ss)", ip_cliente, bloqueio)
                         st.error(f"Muitas tentativas inválidas. Aguarde {bloqueio} segundos e tente novamente.")
-                    elif autenticar_admin(usuario, senha, ADMIN_USER, ADMIN_PASSWORD_HASH):
-                        controlador.registrar_sucesso(ip_cliente, usuario)
-                        iniciar_sessao(st.session_state)
-                        LOG.info("Autenticação administrativa bem-sucedida (ip=%s)", ip_cliente)
-                        st.rerun()
                     else:
-                        duracao = controlador.registrar_falha(ip_cliente, usuario)
-                        LOG.warning("Falha de autenticação administrativa (ip=%s, bloqueio=%ss)", ip_cliente, duracao)
-                        if duracao > 0:
-                            st.error(f"Muitas tentativas inválidas. Aguarde {duracao} segundos e tente novamente.")
+                        identidade_ok = autenticar_credenciais(usuario, senha)
+                        if identidade_ok is not None:
+                            controlador.registrar_sucesso(ip_cliente, usuario)
+                            encerrar_sessao(st.session_state)
+                            iniciar_sessao(st.session_state, identidade=identidade_ok)
+                            st.session_state.aq_pagina = "geral"
+                            LOG.info(
+                                "Autenticação bem-sucedida (usuario=%s, perfil=%s, ip=%s)",
+                                identidade_ok["usuario"],
+                                identidade_ok["perfil"],
+                                ip_cliente,
+                            )
+                            st.rerun()
                         else:
-                            st.error("Usuário ou senha incorretos.")
-                st.caption("Acesso restrito à administração da rede.")
+                            duracao = controlador.registrar_falha(ip_cliente, usuario)
+                            LOG.warning("Falha de autenticação (ip=%s, bloqueio=%ss)", ip_cliente, duracao)
+                            if duracao > 0:
+                                st.error(f"Muitas tentativas inválidas. Aguarde {duracao} segundos e tente novamente.")
+                            else:
+                                st.error("Usuário ou senha incorretos.")
+                st.caption("Acesso autenticado conforme nível de visualização habilitado.")
     st.stop()
 
+sincronizar_identidade_sessao()
+IDENTIDADE_ATUAL = usuario_atual()
+EH_ADMIN = usuario_eh_admin(IDENTIDADE_ATUAL)
+if not EH_ADMIN and st.session_state.aq_pagina == "administracao":
+    st.session_state.aq_pagina = "geral"
+
+
 def mudar_pagina(pagina: str) -> None:
+    if pagina == "administracao" and not usuario_eh_admin(usuario_atual()):
+        st.session_state.aq_pagina = "geral"
+        return
     st.session_state.aq_pagina = pagina
 
 
@@ -1535,15 +2767,26 @@ import plotly.graph_objects as go
 
 with st.sidebar:
     st.markdown('<div class="aq-brand">Novo Atacarejo<small>ANALYTICS · PDV</small></div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="aq-user"><div class="aq-user-name">{escape(ADMIN_USER)}</div>'
-                '<div class="aq-user-sub">Administrador do sistema</div></div>', unsafe_allow_html=True)
+    rotulo_perfil_sidebar = (
+        "Super Administrador"
+        if IDENTIDADE_ATUAL.get("origem_auth") == "secrets"
+        else PERFIS.get(IDENTIDADE_ATUAL.get("perfil", ""), {}).get("curto", "Usuário")
+    )
+    escopo_sidebar = resumo_escopo_usuario(IDENTIDADE_ATUAL)
+    st.markdown(
+        f'<div class="aq-user"><div class="aq-user-name">{escape(IDENTIDADE_ATUAL.get("nome") or IDENTIDADE_ATUAL.get("usuario"))}</div>'
+        f'<div class="aq-user-sub">{escape(rotulo_perfil_sidebar)} · {escape(escopo_sidebar)}</div></div>',
+        unsafe_allow_html=True,
+    )
     st.markdown('<div class="aq-sidebar-label">MENU PRINCIPAL</div>', unsafe_allow_html=True)
 
     paginas = [
         ("geral", "Visão geral", ":material/dashboard:"),
         ("mensal", "Evolução mensal", ":material/monitoring:"),
-        ("administracao", "Administração", ":material/settings:"),
     ]
+    if EH_ADMIN:
+        paginas.append(("administracao", "Administração", ":material/settings:"))
+
     # Barras clicáveis em largura total: sem pontos/círculos de seleção de radio.
     for chave, rotulo, icone in paginas:
         ativo = st.session_state.aq_pagina == chave
@@ -1563,13 +2806,16 @@ with st.sidebar:
         st.rerun()
 
 try:
-    if st.session_state.aq_pagina == "administracao":
+    if st.session_state.aq_pagina == "administracao" and EH_ADMIN:
         administracao()
     else:
         lote = base_ativa()
         if lote is None:
             titulo("Descontos PDV", "Nenhuma base operacional publicada no Supabase.")
-            st.info("Acesse Administração para importar a primeira planilha Excel.")
+            if EH_ADMIN:
+                st.info("Acesse Administração para importar a primeira planilha Excel.")
+            else:
+                st.info("Aguarde a publicação da base operacional pela administração.")
         elif st.session_state.aq_pagina == "mensal":
             evolucao_mensal(lote)
         else:
