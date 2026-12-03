@@ -18,3 +18,7 @@ descontos_pdv.txt
 *.log
 secrets.toml.example
 sql/app.py
+
+ESCALA.md
+LEIA-ME.md
+README.md
